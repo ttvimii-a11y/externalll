@@ -1,6 +1,6 @@
 import os
 import uuid
-import asyncio
+import logging
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import CommandStart
@@ -11,12 +11,25 @@ from aiogram.types import (
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
+
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
+# Render сам подставляет URL сервиса в RENDER_EXTERNAL_URL.
+# Можно задать свой WEBHOOK_URL в переменных окружения.
+WEBHOOK_HOST = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
+WEBHOOK_PATH = "/webhook"
+PORT = int(os.getenv("PORT", 10000))
+
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+
 router = Router()
 
-# Хранилище сделок в памяти (для продакшена лучше БД)
+# Хранилище сделок в памяти
 deals: dict[str, dict] = {}
 
 
@@ -30,7 +43,6 @@ class CreateDeal(StatesGroup):
 async def start(message: Message, state: FSMContext):
     await state.clear()
 
-    # Если в /start пришёл ID сделки — значит перешли по ссылке покупателя
     args = message.text.split(maxsplit=1)
     if len(args) > 1:
         deal_id = args[1].strip()
@@ -61,7 +73,6 @@ async def start(message: Message, state: FSMContext):
         )
         return
 
-    # Обычный старт
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Создать сделку", callback_data="create_deal")]
     ])
@@ -154,19 +165,56 @@ async def confirm_deal(call: CallbackQuery):
         pass
 
 
-# ---------- Запуск ----------
-async def main():
-    if not BOT_TOKEN:
-        raise SystemExit("Не задан BOT_TOKEN в переменных окружения")
+# ---------- Health check для Render ----------
+async def health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
 
+
+# ---------- Webhook startup / shutdown ----------
+async def on_startup(bot: Bot):
+    if not WEBHOOK_HOST:
+        raise RuntimeError(
+            "Не задан ни RENDER_EXTERNAL_URL, ни WEBHOOK_URL. "
+            "Webhook некуда регистрировать."
+        )
+    url = f"{WEBHOOK_HOST.rstrip('/')}{WEBHOOK_PATH}"
+    await bot.set_webhook(url, drop_pending_updates=True)
+    log.info("Webhook установлен: %s", url)
+
+
+async def on_shutdown(bot: Bot):
+    await bot.delete_webhook()
+    log.info("Webhook удалён")
+
+
+def build_app() -> web.Application:
     bot = Bot(BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    print("Бот запущен")
-    await dp.start_polling(bot)
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+
+    app = web.Application()
+
+    # /health — чтобы Render мог проверять сервис
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    # Обработчик webhook-апдейтов от Telegram
+    SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+
+    return app
+
+
+def main():
+    if not BOT_TOKEN:
+        raise SystemExit("Не задан BOT_TOKEN в переменных окружения")
+
+    app = build_app()
+    web.run_app(app, host="0.0.0.0", port=PORT)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
