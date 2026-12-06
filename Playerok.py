@@ -1,8 +1,11 @@
 import os
 import uuid
 import logging
+from html import escape
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
 from aiogram.types import (
     Message, CallbackQuery,
@@ -16,17 +19,14 @@ from aiohttp import web
 
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-
 WEBHOOK_HOST = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
 WEBHOOK_PATH = "/webhook"
 PORT = int(os.getenv("PORT", 10000))
-
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 router = Router()
-
 deals: dict[str, dict] = {}
 
 
@@ -61,7 +61,7 @@ async def start(message: Message, state: FSMContext):
             [InlineKeyboardButton(text="✅ Я передал NFT", callback_data=f"confirm_{deal_id}")]
         ])
         await message.answer(
-            f"🔗 Ссылка на NFT: {deal['nft_link']}\n"
+            f"🔗 Ссылка на NFT: {escape(deal['nft_link'])}\n"
             f"💰 Цена: {deal['price']} ⭐\n\n"
             f"📦 Передайте NFT для получения звёзд.\n"
             f"После передачи нажмите кнопку ниже.",
@@ -116,19 +116,17 @@ async def got_price(message: Message, state: FSMContext):
     me = await message.bot.get_me()
     link = f"https://t.me/{me.username}?start={deal_id}"
 
-    # parse_mode="HTML" — чтобы <code>...</code> работал, а не показывался текстом
     await message.answer(
         f"✅ Сделка создана!\n\n"
-        f"🔗 Ссылка на NFT: {data['nft_link']}\n"
+        f"🔗 Ссылка на NFT: {escape(data['nft_link'])}\n"
         f"💰 Цена: {text} ⭐\n\n"
-        f"📤 Ссылка для покупателя:\n<code>{link}</code>\n\n"
+        f"📤 Ссылка для покупателя:\n<code>{escape(link)}</code>\n\n"
         f"Отправьте её покупателю.",
-        parse_mode="HTML",
         disable_web_page_preview=True,
     )
 
 
-# ---------- Подтверждение передачи ----------
+# ---------- Подтверждение ----------
 @router.callback_query(F.data.startswith("confirm_"))
 async def confirm_deal(call: CallbackQuery):
     deal_id = call.data.split("_", 1)[1]
@@ -148,7 +146,7 @@ async def confirm_deal(call: CallbackQuery):
 
     await call.message.edit_text(
         f"✅ Покупатель подтвердил передачу NFT!\n\n"
-        f"🔗 Ссылка: {deal['nft_link']}\n"
+        f"🔗 Ссылка: {escape(deal['nft_link'])}\n"
         f"💰 Цена: {deal['price']} ⭐\n\n"
         f"📦 Продавец, проверьте получение NFT."
     )
@@ -157,45 +155,73 @@ async def confirm_deal(call: CallbackQuery):
         await call.bot.send_message(
             deal["creator_id"],
             f"🎉 Покупатель подтвердил передачу NFT по сделке!\n"
-            f"🔗 Ссылка: {deal['nft_link']}\n"
+            f"🔗 Ссылка: {escape(deal['nft_link'])}\n"
             f"💰 Цена: {deal['price']} ⭐",
         )
     except Exception:
-        pass
+        log.exception("Failed to notify creator")
 
 
-# ---------- Health check ----------
+# ---------- Служебные endpoints ----------
 async def health(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
-# ---------- Webhook ----------
-async def on_startup(bot: Bot):
-    if not WEBHOOK_HOST:
-        raise RuntimeError(
-            "Не задан ни RENDER_EXTERNAL_URL, ни WEBHOOK_URL."
-        )
-    url = f"{WEBHOOK_HOST.rstrip('/')}{WEBHOOK_PATH}"
-    await bot.set_webhook(url, drop_pending_updates=True)
-    log.info("Webhook установлен: %s", url)
+async def webhook_info(request: web.Request) -> web.Response:
+    bot: Bot = request.app["bot"]
+    try:
+        info = await bot.get_webhook_info()
+        return web.json_response({
+            "url": info.url,
+            "pending_updates": info.pending_update_count,
+            "last_error_date": info.last_error_date.isoformat() if info.last_error_date else None,
+            "last_error_message": info.last_error_message,
+        })
+    except Exception as e:
+        log.exception("get_webhook_info failed")
+        return web.json_response({"error": str(e)}, status=500)
 
 
-async def on_shutdown(bot: Bot):
-    await bot.delete_webhook()
-    log.info("Webhook удалён")
-
-
+# ---------- Сборка приложения ----------
 def build_app() -> web.Application:
-    bot = Bot(BOT_TOKEN)
+    # aiogram 3.23: parse_mode задаётся через DefaultBotProperties, а не в Bot(...)
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
-    dp.startup.register(on_startup)
-    dp.shutdown.register(on_shutdown)
-
     app = web.Application()
+    app["bot"] = bot
+
+    async def on_startup(app: web.Application) -> None:
+        if not WEBHOOK_HOST:
+            log.error("Neither WEBHOOK_URL nor RENDER_EXTERNAL_URL is set")
+            return
+        url = f"{WEBHOOK_HOST.rstrip('/')}{WEBHOOK_PATH}"
+        try:
+            await bot.delete_webhook()
+            await bot.set_webhook(url)
+            info = await bot.get_webhook_info()
+            log.info("Webhook set to: %s", info.url)
+            log.info("Pending updates: %s", info.pending_update_count)
+        except Exception:
+            log.exception("Failed to set webhook")
+
+    async def on_shutdown(app: web.Application) -> None:
+        try:
+            await bot.delete_webhook()
+        except Exception:
+            log.exception("Failed to delete webhook")
+        await bot.session.close()
+
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
+    app.router.add_get("/webhook-info", webhook_info)
 
     SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
     setup_application(app, dp, bot=bot)
@@ -205,8 +231,7 @@ def build_app() -> web.Application:
 
 def main():
     if not BOT_TOKEN:
-        raise SystemExit("Не задан BOT_TOKEN в переменных окружения")
-
+        raise SystemExit("BOT_TOKEN not set")
     app = build_app()
     web.run_app(app, host="0.0.0.0", port=PORT)
 
